@@ -1,0 +1,311 @@
+package com.example.tickreplay;
+
+import com.mojang.authlib.GameProfile;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NbtCompound;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.NetworkSide;
+import net.minecraft.network.PacketCallbacks;
+import net.minecraft.network.packet.Packet;
+import net.minecraft.block.BlockState;
+import net.minecraft.registry.Registries;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.registry.RegistryKeys;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.WorldSavePath;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+import org.jetbrains.annotations.Nullable;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.*;
+
+public final class ReplayManager {
+    public static final String GHOST_TAG = "tickreplay_ghost";
+    /** Hard cap on simultaneously playing replays (/replay max <n>). */
+    public static int maxConcurrent = 20;
+
+    private static final EquipmentSlot[] SLOTS = {EquipmentSlot.MAINHAND, EquipmentSlot.OFFHAND,
+            EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET};
+    private static final String[] KEYS = {"m", "o", "h", "c", "l", "f"};
+
+    private static final class Active {
+        final Recording rec; boolean ended; final ItemStack[] last = new ItemStack[6];
+        Active(Recording rec) { this.rec = rec; }
+    }
+
+    private static final class Replay {
+        final Recording rec; final ServerPlayerEntity dummy; int tick = 0, ev = 0;
+        Replay(Recording rec, ServerPlayerEntity dummy) { this.rec = rec; this.dummy = dummy; }
+    }
+
+    /** Swallows every packet (no socket, no queue growth). */
+    private static final class FakeConnection extends ClientConnection {
+        FakeConnection() { super(NetworkSide.SERVERBOUND); }
+        @Override public void send(Packet<?> packet) {}
+        @Override public void send(Packet<?> packet, @Nullable PacketCallbacks callbacks) {}
+        @Override public void disableAutoRead() {}
+        @Override public void handleDisconnection() {}
+    }
+
+    private static final Map<UUID, Active> recording = new HashMap<>();
+    private static final Map<String, Recording> cache = new HashMap<>();
+    private static final List<Replay> replays = new ArrayList<>();
+    private static int counter = 0;
+
+    private ReplayManager() {}
+
+    public static Path dir(MinecraftServer s) { return s.getSavePath(WorldSavePath.ROOT).resolve("tickrecordings"); }
+    public static int activeCount() { return replays.size(); }
+
+    // ================= recording =================
+    public static void startRecording(ServerPlayerEntity p, String name) {
+        Recording r = new Recording();
+        r.name = name;
+        r.dimension = p.getWorld().getRegistryKey().getValue().toString();
+        recording.put(p.getUuid(), new Active(r));
+    }
+
+    /** Stop capturing (e.g. on death) but keep the data until it's finished/saved. */
+    public static void endRecording(UUID id) {
+        Active a = recording.get(id);
+        if (a != null) a.ended = true;
+    }
+
+    public static Recording finishRecording(UUID id) {
+        Active a = recording.remove(id);
+        return a == null ? null : a.rec;
+    }
+
+    /** Manual save into the world folder (used by /replay stop). */
+    public static Recording stopRecording(MinecraftServer s, UUID id) throws IOException {
+        Recording r = finishRecording(id);
+        if (r == null) return null;
+        r.save(dir(s).resolve(r.name + ".rec"));
+        cache.put(r.name, r);
+        return r;
+    }
+
+    public static Recording get(MinecraftServer s, String name) throws IOException {
+        Recording r = cache.get(name);
+        if (r == null) {
+            Path f = dir(s).resolve(name + ".rec");
+            if (!f.toFile().exists()) return null;
+            r = Recording.load(f);
+            r.name = name;
+            cache.put(name, r);
+        }
+        return r;
+    }
+
+    private static Active active(ServerPlayerEntity p) {
+        Active a = recording.get(p.getUuid());
+        return (a == null || a.ended) ? null : a;
+    }
+
+    private static NbtCompound ev(Active a, String kind) {
+        NbtCompound e = new NbtCompound();
+        e.putInt("t", a.rec.frames.size());
+        e.putString("k", kind);
+        return e;
+    }
+
+    /** Records held item + armor whenever any of it changes. */
+    private static void syncEquip(ServerPlayerEntity p, Active a) {
+        ItemStack[] cur = new ItemStack[6];
+        boolean changed = false;
+        for (int i = 0; i < 6; i++) {
+            cur[i] = p.getEquippedStack(SLOTS[i]).copy();
+            if (a.last[i] == null || !ItemStack.areEqual(a.last[i], cur[i])) changed = true;
+        }
+        if (!changed) return;
+        NbtCompound e = ev(a, "equip");
+        for (int i = 0; i < 6; i++) e.put(KEYS[i], cur[i].writeNbt(new NbtCompound()));
+        a.rec.events.add(e);
+        System.arraycopy(cur, 0, a.last, 0, 6);
+    }
+
+    private static int handId(Hand h) { return h == Hand.MAIN_HAND ? 0 : 1; }
+
+    public static void recordBreak(ServerPlayerEntity p, BlockPos pos, BlockState state) {
+        Active a = active(p); if (a == null) return;
+        syncEquip(p, a);
+        NbtCompound e = ev(a, "break");
+        e.putInt("x", pos.getX()); e.putInt("y", pos.getY()); e.putInt("z", pos.getZ());
+        e.putString("b", Registries.BLOCK.getId(state.getBlock()).toString());
+        a.rec.events.add(e);
+    }
+
+    public static void recordUseBlock(ServerPlayerEntity p, Hand hand, BlockHitResult hit) {
+        Active a = active(p); if (a == null) return;
+        syncEquip(p, a);
+        NbtCompound e = ev(a, "use_block");
+        e.putInt("hand", handId(hand));
+        e.putDouble("hx", hit.getPos().x); e.putDouble("hy", hit.getPos().y); e.putDouble("hz", hit.getPos().z);
+        e.putInt("side", hit.getSide().getId());
+        e.putInt("x", hit.getBlockPos().getX()); e.putInt("y", hit.getBlockPos().getY()); e.putInt("z", hit.getBlockPos().getZ());
+        e.putBoolean("in", hit.isInsideBlock());
+        a.rec.events.add(e);
+    }
+
+    public static void recordUseItem(ServerPlayerEntity p, Hand hand) {
+        Active a = active(p); if (a == null) return;
+        syncEquip(p, a);
+        NbtCompound e = ev(a, "use_item");
+        e.putInt("hand", handId(hand));
+        a.rec.events.add(e);
+    }
+
+    /** kind = "attack" or "use_entity". Entities are matched by type + position on replay (UUIDs differ per world). */
+    public static void recordEntity(ServerPlayerEntity p, String kind, Hand hand, Entity target) {
+        Active a = active(p); if (a == null) return;
+        syncEquip(p, a);
+        NbtCompound e = ev(a, kind);
+        e.putInt("hand", handId(hand));
+        e.putString("e", Registries.ENTITY_TYPE.getId(target.getType()).toString());
+        e.putDouble("ex", target.getX()); e.putDouble("ey", target.getY()); e.putDouble("ez", target.getZ());
+        a.rec.events.add(e);
+    }
+
+    // ================= playback =================
+    /** Spawns up to `count` ghosts, limited by maxConcurrent. Returns how many started. */
+    public static int play(MinecraftServer s, Recording rec, int count) {
+        if (rec.frames.isEmpty()) return 0;
+        int started = 0;
+        while (started < count && replays.size() < maxConcurrent) {
+            replays.add(new Replay(rec, spawnDummy(s, rec)));
+            started++;
+        }
+        return started;
+    }
+
+    public static int stopAll() {
+        int n = replays.size();
+        for (Replay r : new ArrayList<>(replays)) removeDummy(r.dummy);
+        replays.clear();
+        return n;
+    }
+
+    private static ServerPlayerEntity spawnDummy(MinecraftServer s, Recording rec) {
+        ServerWorld world = s.getWorld(RegistryKey.of(RegistryKeys.WORLD, new Identifier(rec.dimension)));
+        if (world == null) world = s.getOverworld();
+        Recording.Frame f = rec.frames.get(0);
+
+        GameProfile profile = new GameProfile(UUID.randomUUID(), "rp_" + (counter++ % 100000));
+        ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile, null);
+        dummy.addCommandTag(GHOST_TAG); // before connect, so the JOIN hook can skip it
+        s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy);
+        dummy.teleport(world, f.x(), f.y(), f.z(), f.yaw(), f.pitch());
+        dummy.setInvulnerable(true);
+        dummy.setNoGravity(true);
+        return dummy;
+    }
+
+    private static void removeDummy(ServerPlayerEntity d) {
+        if (d.networkHandler != null) d.networkHandler.onDisconnected(Text.literal("Replay finished"));
+    }
+
+    private static void apply(ServerPlayerEntity d, Recording.Frame f) {
+        d.refreshPositionAndAngles(f.x(), f.y(), f.z(), f.yaw(), f.pitch());
+        d.setHeadYaw(f.headYaw());
+        d.setBodyYaw(f.yaw());
+        d.setVelocity(Vec3d.ZERO);
+        d.fallDistance = 0;
+        d.setSneaking(f.has(Recording.SNEAK));
+        d.setSprinting(f.has(Recording.SPRINT));
+        d.setOnGround(f.has(Recording.GROUND));
+        d.getInventory().selectedSlot = f.slot();
+        if (!f.has(Recording.USING) && d.isUsingItem()) d.stopUsingItem();
+        if (f.has(Recording.SWING) && !d.handSwinging) d.swingHand(Hand.MAIN_HAND, true);
+    }
+
+    private static Entity find(ServerPlayerEntity d, NbtCompound e) {
+        String type = e.getString("e");
+        double x = e.getDouble("ex"), y = e.getDouble("ey"), z = e.getDouble("ez");
+        Box box = new Box(x - 4, y - 4, z - 4, x + 4, y + 4, z + 4);
+        Entity best = null;
+        double bestD = Double.MAX_VALUE;
+        for (Entity c : d.getServerWorld().getOtherEntities(d, box,
+                en -> en.isAlive() && Registries.ENTITY_TYPE.getId(en.getType()).toString().equals(type))) {
+            double dd = c.squaredDistanceTo(x, y, z);
+            if (dd < bestD) { bestD = dd; best = c; }
+        }
+        return best;
+    }
+
+    /** Re-performs a recorded action through the normal server code. Skips it if the world no longer matches. */
+    private static void runEvent(ServerPlayerEntity d, NbtCompound e) {
+        ServerWorld w = d.getServerWorld();
+        Hand hand = e.getInt("hand") == 0 ? Hand.MAIN_HAND : Hand.OFF_HAND;
+        switch (e.getString("k")) {
+            case "equip" -> {
+                for (int i = 0; i < 6; i++) d.equipStack(SLOTS[i], ItemStack.fromNbt(e.getCompound(KEYS[i])));
+            }
+            case "break" -> {
+                BlockPos pos = new BlockPos(e.getInt("x"), e.getInt("y"), e.getInt("z"));
+                String id = Registries.BLOCK.getId(w.getBlockState(pos).getBlock()).toString();
+                if (id.equals(e.getString("b"))) d.interactionManager.tryBreakBlock(pos);
+            }
+            case "use_block" -> {
+                BlockHitResult hit = new BlockHitResult(
+                        new Vec3d(e.getDouble("hx"), e.getDouble("hy"), e.getDouble("hz")),
+                        Direction.byId(e.getInt("side")),
+                        new BlockPos(e.getInt("x"), e.getInt("y"), e.getInt("z")), e.getBoolean("in"));
+                d.interactionManager.interactBlock(d, w, d.getStackInHand(hand), hand, hit);
+                if (d.currentScreenHandler != d.playerScreenHandler) d.closeHandledScreen();
+            }
+            case "use_item" -> d.interactionManager.interactItem(d, w, d.getStackInHand(hand), hand);
+            case "attack" -> {
+                Entity t = find(d, e);
+                if (t != null) d.attack(t);
+            }
+            case "use_entity" -> {
+                Entity t = find(d, e);
+                if (t != null) d.interact(t, hand);
+            }
+            default -> {}
+        }
+    }
+
+    /** Called once at the end of every server tick. */
+    public static void tick(MinecraftServer server) {
+        for (Map.Entry<UUID, Active> en : recording.entrySet()) {
+            Active a = en.getValue();
+            if (a.ended) continue;
+            ServerPlayerEntity p = server.getPlayerManager().getPlayer(en.getKey());
+            if (p == null) continue;
+            syncEquip(p, a);
+            a.rec.frames.add(Recording.Frame.capture(p));
+        }
+
+        Iterator<Replay> it = replays.iterator();
+        while (it.hasNext()) {
+            Replay r = it.next();
+            ServerPlayerEntity d = r.dummy;
+            if (d.isRemoved() || d.networkHandler == null) { it.remove(); continue; }
+            if (r.tick >= r.rec.frames.size()) { removeDummy(d); it.remove(); continue; }
+            try {
+                List<NbtCompound> evs = r.rec.events;
+                while (r.ev < evs.size() && evs.get(r.ev).getInt("t") <= r.tick) runEvent(d, evs.get(r.ev++));
+                d.playerTick(); // fake players get no packets, so drive pickups/cooldowns/item use ourselves
+                apply(d, r.rec.frames.get(r.tick));
+            } catch (Exception ex) {
+                TickReplayMod.LOGGER.warn("Replay step failed", ex);
+            }
+            r.tick++;
+        }
+    }
+
+    public static void onStop() { recording.clear(); replays.clear(); cache.clear(); }
+}
