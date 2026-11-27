@@ -203,7 +203,7 @@ public final class ReplayManager {
         Recording.Frame f = rec.frames.get(0);
 
         GameProfile profile = new GameProfile(UUID.randomUUID(), "rp_" + (counter++ % 100000));
-        ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile, null);
+ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
         dummy.addCommandTag(GHOST_TAG); // before connect, so the JOIN hook can skip it
         s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy);
         dummy.teleport(world, f.x(), f.y(), f.z(), f.yaw(), f.pitch());
