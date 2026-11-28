@@ -25,6 +25,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
+import net.minecraft.util.Formatting;
 import net.minecraft.util.Hand;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.WorldSavePath;
@@ -72,8 +73,6 @@ public final class ReplayManager {
     private static final List<Replay> replays = new ArrayList<>();
     private static int counter = 0;
     private static final Map<UUID, String[]> SKINS = new java.util.concurrent.ConcurrentHashMap<>();
-    /** True while a ghost joins/leaves, so PlayerManagerMixin can hide the join/leave chat spam. */
-    public static boolean quiet = false;
 
     private ReplayManager() {}
 
@@ -287,8 +286,7 @@ public final class ReplayManager {
         }
         ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
         dummy.addCommandTag(GHOST_TAG); // before connect, so the JOIN hook can skip it
-        quiet = true;
-        try { s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy); } finally { quiet = false; }
+        s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy);
         dummy.teleport(world, f.x(), f.y(), f.z(), f.yaw(), f.pitch());
         dummy.setInvulnerable(true);
         dummy.setNoGravity(true);
@@ -296,10 +294,14 @@ public final class ReplayManager {
     }
 
     private static void removeDummy(ServerPlayerEntity d) {
-        if (d.networkHandler != null) {
-            quiet = true;
-            try { d.networkHandler.onDisconnected(Text.literal("Replay finished")); } finally { quiet = false; }
-        }
+        if (d.networkHandler == null || d.isRemoved()) return;
+        MinecraftServer s = d.getServer();
+        // Same steps as a normal logout, minus the "host left -> stop the server" check, which
+        // matches by NAME and would fire for a ghost that shares the host's name.
+        s.getPlayerManager().broadcast(
+                Text.translatable("multiplayer.player.left", d.getDisplayName()).formatted(Formatting.YELLOW), false);
+        d.onDisconnect();
+        s.getPlayerManager().remove(d);
     }
 
     private static void apply(ServerPlayerEntity d, Recording.Frame f) {
