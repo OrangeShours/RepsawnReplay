@@ -24,6 +24,7 @@ public final class LoopManager {
     private static final List<Recording> runs = new ArrayList<>();
     private static Path toDelete;
     private static UUID realPlayerId;
+    private static boolean snapshotSaved;
 
     private LoopManager() {}
 
@@ -36,13 +37,16 @@ public final class LoopManager {
     /** Called when the real player joins a singleplayer world. */
     public static void onJoin(MinecraftServer server, ServerPlayerEntity player) {
         realPlayerId = player.getUuid();
+        snapshotSaved = false;
         // Defaults while the mod is on: one sleeper skips the night, and no advancement spam from ghosts.
         server.getGameRules().get(GameRules.PLAYERS_SLEEPING_PERCENTAGE).set(0, server);
         server.getGameRules().get(GameRules.ANNOUNCE_ADVANCEMENTS).set(false, server);
 
         String folder = folderOf(server);
         if (tryResume(server, player, folder)) return;
-        boolean loopWorld = sessionActive && folder.equals(currentFolder) && !folder.equals(baseFolder);
+        boolean loopWorld = (sessionActive && folder.equals(currentFolder) && !folder.equals(baseFolder))
+                || tryRecoverLoopWorld(folder); // loop world but no saved progress: keep the session, restart ghosts
+        TickReplayMod.LOGGER.info("[tickreplay] joined '{}': {}", folder, loopWorld ? "loop world, ghosts start from the beginning" : "new session");
         if (loopWorld) {
             server.execute(() -> {
                 for (int i = runs.size() - 1; i >= 0; i--) { // newest first; the cap drops the oldest
@@ -59,9 +63,9 @@ public final class LoopManager {
 
     /** Saves the in-progress run and ghost positions when the world closes (quit to title, game exit). */
     public static void onStopping(MinecraftServer server) {
-        if (!server.isSingleplayer() || !sessionActive || realPlayerId == null) return;
+        if (snapshotSaved || !server.isSingleplayer() || !sessionActive || realPlayerId == null) return;
         Recording cur = ReplayManager.peekRecording(realPlayerId);
-        if (cur == null) return; // already finished (Restart) -> nothing to resume
+        if (cur == null) { TickReplayMod.LOGGER.info("[tickreplay] nothing to save (no run in progress)"); return; }
         try {
             String folder = folderOf(server);
             Path dir = root().resolve("sessions");
@@ -80,6 +84,8 @@ public final class LoopManager {
             }
             n.put("ghosts", gl);
             NbtIo.writeCompressed(n, dir.resolve(folder + ".dat").toFile());
+            snapshotSaved = true;
+            TickReplayMod.LOGGER.info("[tickreplay] saved '{}': {} ticks recorded, {} ghosts", folder, cur.totalFrames, gl.size());
         } catch (IOException e) {
             TickReplayMod.LOGGER.error("Could not save session", e);
         }
@@ -118,9 +124,33 @@ public final class LoopManager {
                 for (int[] g : ghosts) if (g[0] < runs.size()) ReplayManager.playFrom(server, runs.get(g[0]), g[1]);
             });
             Files.deleteIfExists(dat);
+            TickReplayMod.LOGGER.info("[tickreplay] resumed '{}': {} ticks recorded, {} ghosts", folder, cur.totalFrames, ghosts.size());
             return true;
         } catch (IOException | RuntimeException e) {
             TickReplayMod.LOGGER.error("Could not resume session", e);
+            return false;
+        }
+    }
+
+    /** A "<base>_loopN" world with no saved progress: rebuild the session from the run folders on disk. */
+    private static boolean tryRecoverLoopWorld(String folder) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^(.+)_loop(\\d+)$").matcher(folder);
+        if (!m.matches()) return false;
+        String base = m.group(1);
+        int n = Integer.parseInt(m.group(2));
+        if (!Files.exists(root().resolve(base).resolve("template.dat"))) return false;
+        try {
+            List<Recording> loaded = new ArrayList<>();
+            for (int i = 1; i < n && Files.exists(runDir(base, i).resolve("meta.dat")); i++) loaded.add(Recording.open(runDir(base, i)));
+            runs.clear();
+            runs.addAll(loaded);
+            sessionActive = true;
+            baseFolder = base;
+            currentFolder = folder;
+            loop = n;
+            return true;
+        } catch (IOException | RuntimeException e) {
+            TickReplayMod.LOGGER.error("Could not recover session", e);
             return false;
         }
     }

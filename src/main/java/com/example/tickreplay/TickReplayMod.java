@@ -33,6 +33,10 @@ public class TickReplayMod implements ModInitializer {
     public void onInitialize() {
         ServerTickEvents.END_SERVER_TICK.register(server -> { ReplayManager.tick(server); LoopManager.tick(server); });
         ServerLifecycleEvents.SERVER_STOPPING.register(LoopManager::onStopping);
+        // Also save the moment the player leaves, while ghosts and the run are still fully intact.
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            if (server.isSingleplayer() && !handler.player.getCommandTags().contains(ReplayManager.GHOST_TAG)) LoopManager.onStopping(server);
+        });
         ServerLifecycleEvents.SERVER_STOPPED.register(s -> ReplayManager.onStop());
 
         // Auto-record the real player in singleplayer; ghosts are skipped via their tag.
