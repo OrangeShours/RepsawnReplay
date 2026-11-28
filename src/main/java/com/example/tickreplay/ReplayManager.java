@@ -12,6 +12,7 @@ import net.minecraft.network.ClientConnection;
 import net.minecraft.network.NetworkSide;
 import net.minecraft.network.PacketCallbacks;
 import net.minecraft.network.packet.Packet;
+import net.minecraft.block.BedBlock;
 import net.minecraft.block.BlockState;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.Item;
@@ -37,6 +38,7 @@ import net.minecraft.util.math.Vec3d;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 
@@ -55,7 +57,9 @@ public final class ReplayManager {
     }
 
     private static final class Replay {
-        final Recording rec; final ServerPlayerEntity dummy; int tick = 0, ev = 0;
+        final Recording rec; final ServerPlayerEntity dummy; int tick = 0;
+        // only the current block of the run is held in memory
+        int block = -1; NbtCompound header; Recording.Frame[] frames; List<NbtCompound> evs = List.of(); int evPos = 0;
         Replay(Recording rec, ServerPlayerEntity dummy) { this.rec = rec; this.dummy = dummy; }
     }
 
@@ -72,6 +76,9 @@ public final class ReplayManager {
     private static final Map<String, Recording> cache = new HashMap<>();
     private static final List<Replay> replays = new ArrayList<>();
     private static int counter = 0;
+    /** UUIDs of live ghosts. IntegratedServerMixin uses this so ghosts are never treated as the host. */
+    private static final Set<UUID> GHOST_IDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    public static boolean isGhostUuid(UUID id) { return GHOST_IDS.contains(id); }
     private static final Map<UUID, String[]> SKINS = new java.util.concurrent.ConcurrentHashMap<>();
 
     private ReplayManager() {}
@@ -80,9 +87,8 @@ public final class ReplayManager {
     public static int activeCount() { return replays.size(); }
 
     // ================= recording =================
-    public static void startRecording(ServerPlayerEntity p, String name) {
-        Recording r = new Recording();
-        r.name = name;
+    public static void startRecording(ServerPlayerEntity p, String name, Path dir) {
+        Recording r = Recording.create(dir, name);
         r.dimension = p.getWorld().getRegistryKey().getValue().toString();
         captureSkin(p, r);
         recording.put(p.getUuid(), new Active(r));
@@ -127,16 +133,37 @@ public final class ReplayManager {
         if (a != null) a.ended = true;
     }
 
+    public static Recording peekRecording(UUID id) { Active a = recording.get(id); return a == null ? null : a.rec; }
+    public static boolean isEnded(UUID id) { Active a = recording.get(id); return a != null && a.ended; }
+
+    /** Continue an in-progress recording after the player left and came back. */
+    public static void resumeRecording(ServerPlayerEntity p, Recording rec, boolean ended) {
+        Active a = new Active(rec);
+        a.ended = ended;
+        recording.put(p.getUuid(), a);
+    }
+
+    /** For saving: {runIndex, nextTick, nextEvent} for every ghost that belongs to one of `runs`. */
+    public static List<int[]> ghostProgress(List<Recording> runs) {
+        List<int[]> out = new ArrayList<>();
+        for (Replay r : replays) {
+            int i = runs.indexOf(r.rec);
+            if (i >= 0) out.add(new int[]{i, r.tick});
+        }
+        return out;
+    }
+
     public static Recording finishRecording(UUID id) {
         Active a = recording.remove(id);
-        return a == null ? null : a.rec;
+        if (a == null) return null;
+        a.rec.finish();
+        return a.rec;
     }
 
     /** Manual save into the world folder (used by /replay stop). */
     public static Recording stopRecording(MinecraftServer s, UUID id) throws IOException {
         Recording r = finishRecording(id);
         if (r == null) return null;
-        r.save(dir(s).resolve(r.name + ".rec"));
         cache.put(r.name, r);
         return r;
     }
@@ -144,10 +171,9 @@ public final class ReplayManager {
     public static Recording get(MinecraftServer s, String name) throws IOException {
         Recording r = cache.get(name);
         if (r == null) {
-            Path f = dir(s).resolve(name + ".rec");
-            if (!f.toFile().exists()) return null;
-            r = Recording.load(f);
-            r.name = name;
+            Path f = dir(s).resolve(name);
+            if (!Files.exists(f.resolve("meta.dat"))) return null;
+            r = Recording.open(f);
             cache.put(name, r);
         }
         return r;
@@ -160,7 +186,7 @@ public final class ReplayManager {
 
     private static NbtCompound ev(Active a, String kind) {
         NbtCompound e = new NbtCompound();
-        e.putInt("t", a.rec.frames.size());
+        e.putInt("t", a.rec.totalFrames);
         e.putString("k", kind);
         return e;
     }
@@ -176,7 +202,7 @@ public final class ReplayManager {
         if (!changed) return;
         NbtCompound e = ev(a, "equip");
         for (int i = 0; i < 6; i++) e.put(KEYS[i], cur[i].writeNbt(new NbtCompound()));
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
         System.arraycopy(cur, 0, a.last, 0, 6);
     }
 
@@ -188,7 +214,7 @@ public final class ReplayManager {
         NbtCompound e = ev(a, "break");
         e.putInt("x", pos.getX()); e.putInt("y", pos.getY()); e.putInt("z", pos.getZ());
         e.putString("b", Registries.BLOCK.getId(state.getBlock()).toString());
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     public static void recordUseBlock(ServerPlayerEntity p, Hand hand, BlockHitResult hit) {
@@ -201,7 +227,7 @@ public final class ReplayManager {
         e.putInt("x", hit.getBlockPos().getX()); e.putInt("y", hit.getBlockPos().getY()); e.putInt("z", hit.getBlockPos().getZ());
         e.putBoolean("in", hit.isInsideBlock());
         e.putString("i", Registries.ITEM.getId(p.getStackInHand(hand).getItem()).toString());
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     /** Fired (via BlockItemMixin) after a block was actually placed by a recorded player. */
@@ -213,14 +239,14 @@ public final class ReplayManager {
         e.putInt("hand", handId(hand));
         e.put("s", NbtHelper.fromBlockState(state));
         e.putString("i", Registries.ITEM.getId(state.getBlock().asItem()).toString());
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     public static void recordChat(ServerPlayerEntity p, String text) {
         Active a = active(p); if (a == null || text.isEmpty()) return;
         NbtCompound e = ev(a, "chat");
         e.putString("m", text);
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     /** Fired (via PlayerEntityMixin) whenever a recorded player drops an item stack. */
@@ -232,7 +258,7 @@ public final class ReplayManager {
         e.put("s", stack.writeNbt(new NbtCompound()));
         e.putBoolean("r", throwRandomly);
         e.putBoolean("o", retain);
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     public static void recordUseItem(ServerPlayerEntity p, Hand hand) {
@@ -240,7 +266,7 @@ public final class ReplayManager {
         syncEquip(p, a);
         NbtCompound e = ev(a, "use_item");
         e.putInt("hand", handId(hand));
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     /** kind = "attack" or "use_entity". Entities are matched by type + position on replay (UUIDs differ per world). */
@@ -251,19 +277,65 @@ public final class ReplayManager {
         e.putInt("hand", handId(hand));
         e.putString("e", Registries.ENTITY_TYPE.getId(target.getType()).toString());
         e.putDouble("ex", target.getX()); e.putDouble("ey", target.getY()); e.putDouble("ez", target.getZ());
-        a.rec.events.add(e);
+        a.rec.addEvent(e);
     }
 
     // ================= playback =================
     /** Spawns up to `count` ghosts, limited by maxConcurrent. Returns how many started. */
     public static int play(MinecraftServer s, Recording rec, int count) {
-        if (rec.frames.isEmpty()) return 0;
+        if (rec.totalFrames == 0) return 0;
         int started = 0;
         while (started < count && replays.size() < maxConcurrent) {
-            replays.add(new Replay(rec, spawnDummy(s, rec)));
+            Recording.Frame f = frameAt(rec, 0);
+            if (f == null) break;
+            replays.add(new Replay(rec, spawnDummy(s, rec, f)));
             started++;
         }
         return started;
+    }
+
+    private static Recording.Frame frameAt(Recording rec, int tick) {
+        try {
+            return rec.loadBlock(tick / Recording.BLOCK).frames[tick % Recording.BLOCK];
+        } catch (Exception e) {
+            TickReplayMod.LOGGER.warn("Could not read recording {}", rec.name, e);
+            return null;
+        }
+    }
+
+    /** Loads the block that contains r.tick and skips events that already ran. */
+    private static void loadBlock(Replay r) {
+        int bi = r.tick / Recording.BLOCK;
+        try {
+            Recording.Block b = r.rec.loadBlock(bi);
+            r.frames = b.frames;
+            r.evs = b.events;
+            r.block = bi;
+            r.evPos = 0;
+            while (r.evPos < r.evs.size() && r.evs.get(r.evPos).getInt("t") < r.tick) r.evPos++;
+            r.header = b.headerEquip;
+        } catch (Exception e) {
+            TickReplayMod.LOGGER.warn("Could not read block {} of {}", bi, r.rec.name, e);
+            r.frames = null;
+        }
+    }
+
+    /** Starts a ghost in the middle of its run (used when re-entering a saved world). */
+    public static boolean playFrom(MinecraftServer s, Recording rec, int tick) {
+        if (tick >= rec.totalFrames || replays.size() >= maxConcurrent) return false;
+        Recording.Frame f = frameAt(rec, tick);
+        if (f == null) return false;
+        ServerPlayerEntity d = spawnDummy(s, rec, f);
+        Replay r = new Replay(rec, d);
+        r.tick = tick;
+        loadBlock(r);
+        if (r.frames == null) { removeDummy(d); return false; }
+        if (r.header != null) runEvent(d, r.header);            // equipment at the start of this block
+        for (int j = 0; j < r.evPos; j++) {                      // equipment changes before `tick` in this block
+            if ("equip".equals(r.evs.get(j).getString("k"))) runEvent(d, r.evs.get(j));
+        }
+        replays.add(r);
+        return true;
     }
 
     public static int stopAll() {
@@ -273,13 +345,13 @@ public final class ReplayManager {
         return n;
     }
 
-    private static ServerPlayerEntity spawnDummy(MinecraftServer s, Recording rec) {
+    private static ServerPlayerEntity spawnDummy(MinecraftServer s, Recording rec, Recording.Frame f) {
         ServerWorld world = s.getWorld(RegistryKey.of(RegistryKeys.WORLD, new Identifier(rec.dimension)));
         if (world == null) world = s.getOverworld();
-        Recording.Frame f = rec.frames.get(0);
 
         String nm = rec.playerName.isEmpty() ? "rp_" + (counter++ % 100000) : rec.playerName;
         GameProfile profile = new GameProfile(UUID.randomUUID(), nm);
+        GHOST_IDS.add(profile.getId());
         if (!rec.texValue.isEmpty()) {
             profile.getProperties().put("textures",
                     new Property("textures", rec.texValue, rec.texSig.isEmpty() ? null : rec.texSig));
@@ -302,6 +374,7 @@ public final class ReplayManager {
                 Text.translatable("multiplayer.player.left", d.getDisplayName()).formatted(Formatting.YELLOW), false);
         d.onDisconnect();
         s.getPlayerManager().remove(d);
+        GHOST_IDS.remove(d.getUuid());
     }
 
     private static void apply(ServerPlayerEntity d, Recording.Frame f) {
@@ -346,6 +419,8 @@ public final class ReplayManager {
                 if (id.equals(e.getString("b"))) d.interactionManager.tryBreakBlock(pos);
             }
             case "use_block" -> {
+                // Ghosts must never sleep (they'd count toward skipping the night / set spawn points).
+                if (w.getBlockState(new BlockPos(e.getInt("x"), e.getInt("y"), e.getInt("z"))).getBlock() instanceof BedBlock) return;
                 BlockHitResult hit = new BlockHitResult(
                         new Vec3d(e.getDouble("hx"), e.getDouble("hy"), e.getDouble("hz")),
                         Direction.byId(e.getInt("side")),
@@ -403,20 +478,22 @@ public final class ReplayManager {
             ServerPlayerEntity p = server.getPlayerManager().getPlayer(en.getKey());
             if (p == null) continue;
             syncEquip(p, a);
-            a.rec.frames.add(Recording.Frame.capture(p));
+            a.rec.addFrame(Recording.Frame.capture(p));
         }
 
         Iterator<Replay> it = replays.iterator();
         while (it.hasNext()) {
             Replay r = it.next();
             ServerPlayerEntity d = r.dummy;
-            if (d.isRemoved() || d.networkHandler == null) { it.remove(); continue; }
-            if (r.tick >= r.rec.frames.size()) { removeDummy(d); it.remove(); continue; }
+            if (d.isRemoved() || d.networkHandler == null) { GHOST_IDS.remove(d.getUuid()); it.remove(); continue; }
+            if (r.tick >= r.rec.totalFrames) { removeDummy(d); it.remove(); continue; }
             try {
-                List<NbtCompound> evs = r.rec.events;
-                while (r.ev < evs.size() && evs.get(r.ev).getInt("t") <= r.tick) runEvent(d, evs.get(r.ev++));
+                if (r.block != r.tick / Recording.BLOCK) loadBlock(r);
+                if (r.frames == null) { removeDummy(d); it.remove(); continue; } // block missing/unreadable
+                while (r.evPos < r.evs.size() && r.evs.get(r.evPos).getInt("t") <= r.tick) runEvent(d, r.evs.get(r.evPos++));
+                if (d.hasVehicle()) d.stopRiding(); // ghosts can't steer boats/horses; just follow the recorded path
                 d.playerTick(); // fake players get no packets, so drive pickups/cooldowns/item use ourselves
-                apply(d, r.rec.frames.get(r.tick));
+                apply(d, r.frames[r.tick - r.block * Recording.BLOCK]);
             } catch (Exception ex) {
                 TickReplayMod.LOGGER.warn("Replay step failed", ex);
             }
@@ -424,5 +501,5 @@ public final class ReplayManager {
         }
     }
 
-    public static void onStop() { recording.clear(); replays.clear(); cache.clear(); }
+    public static void onStop() { recording.clear(); replays.clear(); cache.clear(); GHOST_IDS.clear(); }
 }

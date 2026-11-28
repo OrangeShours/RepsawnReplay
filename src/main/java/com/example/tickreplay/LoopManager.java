@@ -2,6 +2,9 @@ package com.example.tickreplay;
 
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.nbt.NbtCompound;
+import net.minecraft.nbt.NbtElement;
+import net.minecraft.nbt.NbtList;
+import net.minecraft.world.GameRules;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
@@ -20,17 +23,25 @@ public final class LoopManager {
     private static int loop = 1;
     private static final List<Recording> runs = new ArrayList<>();
     private static Path toDelete;
+    private static UUID realPlayerId;
 
     private LoopManager() {}
 
     private static Path root() { return FabricLoader.getInstance().getGameDir().resolve("tickreplay"); }
     private static Path worldPath(MinecraftServer s) { return s.getSavePath(WorldSavePath.ROOT).toAbsolutePath().normalize(); }
     private static String folderOf(MinecraftServer s) { return worldPath(s).getFileName().toString(); }
+    private static Path runDir(String base, int n) { return root().resolve(base).resolve("run" + n); }
     private static Path savesDir(MinecraftServer s) { return worldPath(s).getParent(); }
 
     /** Called when the real player joins a singleplayer world. */
     public static void onJoin(MinecraftServer server, ServerPlayerEntity player) {
+        realPlayerId = player.getUuid();
+        // Defaults while the mod is on: one sleeper skips the night, and no advancement spam from ghosts.
+        server.getGameRules().get(GameRules.PLAYERS_SLEEPING_PERCENTAGE).set(0, server);
+        server.getGameRules().get(GameRules.ANNOUNCE_ADVANCEMENTS).set(false, server);
+
         String folder = folderOf(server);
+        if (tryResume(server, player, folder)) return;
         boolean loopWorld = sessionActive && folder.equals(currentFolder) && !folder.equals(baseFolder);
         if (loopWorld) {
             server.execute(() -> {
@@ -42,7 +53,76 @@ public final class LoopManager {
         } else {
             beginSession(server, folder);
         }
-        ReplayManager.startRecording(player, "run" + (runs.size() + 1));
+        int n = runs.size() + 1;
+        ReplayManager.startRecording(player, "run" + n, runDir(baseFolder, n));
+    }
+
+    /** Saves the in-progress run and ghost positions when the world closes (quit to title, game exit). */
+    public static void onStopping(MinecraftServer server) {
+        if (!server.isSingleplayer() || !sessionActive || realPlayerId == null) return;
+        Recording cur = ReplayManager.peekRecording(realPlayerId);
+        if (cur == null) return; // already finished (Restart) -> nothing to resume
+        try {
+            String folder = folderOf(server);
+            Path dir = root().resolve("sessions");
+            Files.createDirectories(dir);
+            cur.savePartial();
+            NbtCompound n = new NbtCompound();
+            n.putString("base", baseFolder);
+            n.putInt("loop", loop);
+            n.putInt("runs", runs.size());
+            n.putBoolean("ended", ReplayManager.isEnded(realPlayerId));
+            NbtList gl = new NbtList();
+            for (int[] g : ReplayManager.ghostProgress(runs)) {
+                NbtCompound c = new NbtCompound();
+                c.putInt("run", g[0]); c.putInt("tick", g[1]);
+                gl.add(c);
+            }
+            n.put("ghosts", gl);
+            NbtIo.writeCompressed(n, dir.resolve(folder + ".dat").toFile());
+        } catch (IOException e) {
+            TickReplayMod.LOGGER.error("Could not save session", e);
+        }
+    }
+
+    /** If this world was closed mid-run, pick up exactly where it left off. */
+    private static boolean tryResume(MinecraftServer server, ServerPlayerEntity player, String folder) {
+        Path dir = root().resolve("sessions");
+        Path dat = dir.resolve(folder + ".dat");
+        if (!Files.exists(dat)) return false;
+        try {
+            NbtCompound n = NbtIo.readCompressed(dat.toFile());
+            String base = n.getString("base");
+            int count = n.getInt("runs");
+            List<Recording> loaded = new ArrayList<>();
+            for (int i = 1; i <= count; i++) {
+                loaded.add(Recording.open(runDir(base, i)));
+            }
+            Recording cur = Recording.resume(runDir(base, count + 1));
+
+            runs.clear();
+            runs.addAll(loaded);
+            sessionActive = true;
+            baseFolder = base;
+            currentFolder = folder;
+            loop = n.getInt("loop");
+            ReplayManager.resumeRecording(player, cur, n.getBoolean("ended"));
+
+            List<int[]> ghosts = new ArrayList<>();
+            NbtList gl = n.getList("ghosts", NbtElement.COMPOUND_TYPE);
+            for (int i = 0; i < gl.size(); i++) {
+                NbtCompound c = gl.getCompound(i);
+                ghosts.add(new int[]{c.getInt("run"), c.getInt("tick")});
+            }
+            server.execute(() -> {
+                for (int[] g : ghosts) if (g[0] < runs.size()) ReplayManager.playFrom(server, runs.get(g[0]), g[1]);
+            });
+            Files.deleteIfExists(dat);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            TickReplayMod.LOGGER.error("Could not resume session", e);
+            return false;
+        }
     }
 
     private static void beginSession(MinecraftServer server, String folder) {
@@ -80,13 +160,12 @@ public final class LoopManager {
     public static String finishAndPrepare(MinecraftServer s, UUID playerId) {
         try {
             Recording r = ReplayManager.finishRecording(playerId);
-            if (r != null && !r.frames.isEmpty()) {
-                runs.add(r);
-                r.save(root().resolve(baseFolder).resolve("run" + runs.size() + ".rec"));
-            }
+            if (r != null && r.totalFrames > 0) runs.add(r); // already finished and on disk
             loop++;
             String next = baseFolder + "_loop" + loop;
             Path dst = savesDir(s).resolve(next);
+            deleteTree(dst); // leftovers from an earlier session with the same name
+            Files.deleteIfExists(root().resolve("sessions").resolve(next + ".dat"));
             Files.createDirectories(dst);
 
             NbtCompound nbt = NbtIo.readCompressed(root().resolve(baseFolder).resolve("template.dat").toFile());
@@ -100,6 +179,13 @@ public final class LoopManager {
         } catch (IOException e) {
             TickReplayMod.LOGGER.error("Restart failed", e);
             return null;
+        }
+    }
+
+    private static void deleteTree(Path dir) throws IOException {
+        if (!Files.exists(dir)) return;
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) Files.delete(p);
         }
     }
 

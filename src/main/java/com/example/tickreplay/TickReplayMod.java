@@ -32,6 +32,7 @@ public class TickReplayMod implements ModInitializer {
     @Override
     public void onInitialize() {
         ServerTickEvents.END_SERVER_TICK.register(server -> { ReplayManager.tick(server); LoopManager.tick(server); });
+        ServerLifecycleEvents.SERVER_STOPPING.register(LoopManager::onStopping);
         ServerLifecycleEvents.SERVER_STOPPED.register(s -> ReplayManager.onStop());
 
         // Auto-record the real player in singleplayer; ghosts are skipped via their tag.
@@ -72,7 +73,9 @@ public class TickReplayMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registry, env) -> dispatcher.register(
             literal("replay").requires(src -> src.hasPermissionLevel(2))
                 .then(literal("record").then(argument("name", StringArgumentType.word()).executes(c -> {
-                    ReplayManager.startRecording(c.getSource().getPlayerOrThrow(), StringArgumentType.getString(c, "name"));
+                    String nm = StringArgumentType.getString(c, "name");
+                    ReplayManager.startRecording(c.getSource().getPlayerOrThrow(), nm,
+                            ReplayManager.dir(c.getSource().getServer()).resolve(nm));
                     msg(c, "Recording started. Use /replay stop to save.");
                     return 1;
                 })))
@@ -81,7 +84,7 @@ public class TickReplayMod implements ModInitializer {
                     try {
                         var r = ReplayManager.stopRecording(c.getSource().getServer(), p.getUuid());
                         if (r == null) { msg(c, "You are not recording."); return 0; }
-                        msg(c, "Saved '" + r.name + "' (" + r.frames.size() + " ticks).");
+                        msg(c, "Saved '" + r.name + "' (" + r.totalFrames + " ticks).");
                     } catch (IOException e) { msg(c, "Save failed: " + e.getMessage()); return 0; }
                     return 1;
                 }))
@@ -105,8 +108,8 @@ public class TickReplayMod implements ModInitializer {
                 .then(literal("list").executes(c -> {
                     var dir = ReplayManager.dir(c.getSource().getServer());
                     try (Stream<Path> files = Files.exists(dir) ? Files.list(dir) : Stream.empty()) {
-                        String names = String.join(", ", files.map(f -> f.getFileName().toString())
-                                .filter(n -> n.endsWith(".rec")).map(n -> n.substring(0, n.length() - 4)).toList());
+                        String names = String.join(", ", files.filter(f -> Files.exists(f.resolve("meta.dat")))
+                                .map(f -> f.getFileName().toString()).toList());
                         msg(c, names.isEmpty() ? "No recordings." : names);
                     } catch (IOException e) { msg(c, "List failed: " + e.getMessage()); }
                     return 1;
