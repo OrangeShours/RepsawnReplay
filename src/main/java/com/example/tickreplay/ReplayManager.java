@@ -1,6 +1,9 @@
 package com.example.tickreplay;
 
 import com.mojang.authlib.GameProfile;
+import com.mojang.authlib.properties.Property;
+import net.minecraft.network.message.MessageType;
+import net.minecraft.network.message.SignedMessage;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.item.ItemStack;
@@ -10,6 +13,11 @@ import net.minecraft.network.NetworkSide;
 import net.minecraft.network.PacketCallbacks;
 import net.minecraft.network.packet.Packet;
 import net.minecraft.block.BlockState;
+import net.minecraft.item.BlockItem;
+import net.minecraft.item.Item;
+import net.minecraft.nbt.NbtHelper;
+import net.minecraft.sound.BlockSoundGroup;
+import net.minecraft.sound.SoundCategory;
 import net.minecraft.registry.Registries;
 import net.minecraft.registry.RegistryKey;
 import net.minecraft.registry.RegistryKeys;
@@ -63,6 +71,9 @@ public final class ReplayManager {
     private static final Map<String, Recording> cache = new HashMap<>();
     private static final List<Replay> replays = new ArrayList<>();
     private static int counter = 0;
+    private static final Map<UUID, String[]> SKINS = new java.util.concurrent.ConcurrentHashMap<>();
+    /** True while a ghost joins/leaves, so PlayerManagerMixin can hide the join/leave chat spam. */
+    public static boolean quiet = false;
 
     private ReplayManager() {}
 
@@ -74,7 +85,41 @@ public final class ReplayManager {
         Recording r = new Recording();
         r.name = name;
         r.dimension = p.getWorld().getRegistryKey().getValue().toString();
+        captureSkin(p, r);
         recording.put(p.getUuid(), new Active(r));
+    }
+
+    /** Remembers the player's name and skin texture so ghosts can look like them. */
+    private static void captureSkin(ServerPlayerEntity p, Recording r) {
+        GameProfile gp = p.getGameProfile();
+        r.playerName = gp.getName();
+        String[] cached = SKINS.get(gp.getId());
+        if (cached == null) {
+            for (Property t : gp.getProperties().get("textures")) {
+                cached = new String[]{t.getValue(), t.hasSignature() ? t.getSignature() : ""};
+                SKINS.put(gp.getId(), cached);
+                break;
+            }
+        }
+        if (cached != null) { r.texValue = cached[0]; r.texSig = cached[1]; return; }
+
+        // Singleplayer profiles often have no skin data yet: ask Mojang in the background.
+        MinecraftServer s = p.getServer();
+        UUID id = gp.getId();
+        String nm = gp.getName();
+        java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+                GameProfile filled = s.getSessionService().fillProfileProperties(new GameProfile(id, nm), true);
+                for (Property t : filled.getProperties().get("textures")) {
+                    String[] v = {t.getValue(), t.hasSignature() ? t.getSignature() : ""};
+                    SKINS.put(id, v);
+                    s.execute(() -> { r.texValue = v[0]; r.texSig = v[1]; });
+                    break;
+                }
+            } catch (Exception ex) {
+                TickReplayMod.LOGGER.warn("Skin lookup failed", ex);
+            }
+        });
     }
 
     /** Stop capturing (e.g. on death) but keep the data until it's finished/saved. */
@@ -156,6 +201,38 @@ public final class ReplayManager {
         e.putInt("side", hit.getSide().getId());
         e.putInt("x", hit.getBlockPos().getX()); e.putInt("y", hit.getBlockPos().getY()); e.putInt("z", hit.getBlockPos().getZ());
         e.putBoolean("in", hit.isInsideBlock());
+        e.putString("i", Registries.ITEM.getId(p.getStackInHand(hand).getItem()).toString());
+        a.rec.events.add(e);
+    }
+
+    /** Fired (via BlockItemMixin) after a block was actually placed by a recorded player. */
+    public static void recordPlace(ServerPlayerEntity p, BlockPos pos, BlockState state, Hand hand) {
+        Active a = active(p); if (a == null) return;
+        syncEquip(p, a);
+        NbtCompound e = ev(a, "place");
+        e.putInt("x", pos.getX()); e.putInt("y", pos.getY()); e.putInt("z", pos.getZ());
+        e.putInt("hand", handId(hand));
+        e.put("s", NbtHelper.fromBlockState(state));
+        e.putString("i", Registries.ITEM.getId(state.getBlock().asItem()).toString());
+        a.rec.events.add(e);
+    }
+
+    public static void recordChat(ServerPlayerEntity p, String text) {
+        Active a = active(p); if (a == null || text.isEmpty()) return;
+        NbtCompound e = ev(a, "chat");
+        e.putString("m", text);
+        a.rec.events.add(e);
+    }
+
+    /** Fired (via PlayerEntityMixin) whenever a recorded player drops an item stack. */
+    public static void recordDrop(ServerPlayerEntity p, ItemStack stack, boolean throwRandomly, boolean retain) {
+        Active a = active(p);
+        if (a == null || !p.isAlive() || stack.isEmpty()) return; // death drops are not replayed
+        syncEquip(p, a);
+        NbtCompound e = ev(a, "drop");
+        e.put("s", stack.writeNbt(new NbtCompound()));
+        e.putBoolean("r", throwRandomly);
+        e.putBoolean("o", retain);
         a.rec.events.add(e);
     }
 
@@ -202,10 +279,16 @@ public final class ReplayManager {
         if (world == null) world = s.getOverworld();
         Recording.Frame f = rec.frames.get(0);
 
-        GameProfile profile = new GameProfile(UUID.randomUUID(), "rp_" + (counter++ % 100000));
-ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
+        String nm = rec.playerName.isEmpty() ? "rp_" + (counter++ % 100000) : rec.playerName;
+        GameProfile profile = new GameProfile(UUID.randomUUID(), nm);
+        if (!rec.texValue.isEmpty()) {
+            profile.getProperties().put("textures",
+                    new Property("textures", rec.texValue, rec.texSig.isEmpty() ? null : rec.texSig));
+        }
+        ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
         dummy.addCommandTag(GHOST_TAG); // before connect, so the JOIN hook can skip it
-        s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy);
+        quiet = true;
+        try { s.getPlayerManager().onPlayerConnect(new FakeConnection(), dummy); } finally { quiet = false; }
         dummy.teleport(world, f.x(), f.y(), f.z(), f.yaw(), f.pitch());
         dummy.setInvulnerable(true);
         dummy.setNoGravity(true);
@@ -213,7 +296,10 @@ ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
     }
 
     private static void removeDummy(ServerPlayerEntity d) {
-        if (d.networkHandler != null) d.networkHandler.onDisconnected(Text.literal("Replay finished"));
+        if (d.networkHandler != null) {
+            quiet = true;
+            try { d.networkHandler.onDisconnected(Text.literal("Replay finished")); } finally { quiet = false; }
+        }
     }
 
     private static void apply(ServerPlayerEntity d, Recording.Frame f) {
@@ -262,8 +348,37 @@ ServerPlayerEntity dummy = new ServerPlayerEntity(s, world, profile);
                         new Vec3d(e.getDouble("hx"), e.getDouble("hy"), e.getDouble("hz")),
                         Direction.byId(e.getInt("side")),
                         new BlockPos(e.getInt("x"), e.getInt("y"), e.getInt("z")), e.getBoolean("in"));
-                d.interactionManager.interactBlock(d, w, d.getStackInHand(hand), hand, hit);
+                // Block items are placed by the separate "place" event, so here only the clicked block reacts.
+                Item recorded = Registries.ITEM.get(new Identifier(e.getString("i")));
+                ItemStack used = recorded instanceof BlockItem ? ItemStack.EMPTY : d.getStackInHand(hand);
+                d.interactionManager.interactBlock(d, w, used, hand, hit);
                 if (d.currentScreenHandler != d.playerScreenHandler) d.closeHandledScreen();
+            }
+            case "place" -> {
+                BlockPos pos = new BlockPos(e.getInt("x"), e.getInt("y"), e.getInt("z"));
+                BlockState state = NbtHelper.toBlockState(Registries.BLOCK.getReadOnlyWrapper(), e.getCompound("s"));
+                BlockState cur = w.getBlockState(pos);
+                if (cur.isAir() || cur.isReplaceable()) {   // skip if the world drifted and something solid is there
+                    w.setBlockState(pos, state, 11);
+                    Item item = Registries.ITEM.get(new Identifier(e.getString("i")));
+                    state.getBlock().onPlaced(w, pos, state, d, new ItemStack(item));
+                    BlockSoundGroup sg = state.getSoundGroup();
+                    w.playSound(null, pos, sg.getPlaceSound(), SoundCategory.BLOCKS, (sg.getVolume() + 1.0f) / 2.0f, sg.getPitch() * 0.8f);
+                    d.swingHand(hand, true);
+                    ItemStack held = d.getStackInHand(hand);   // inventory removal is best-effort only
+                    if (held.isOf(item)) held.decrement(1);
+                }
+            }
+            case "drop" -> {
+                ItemStack st = ItemStack.fromNbt(e.getCompound("s"));
+                if (!st.isEmpty()) d.dropItem(st, e.getBoolean("r"), e.getBoolean("o"));
+            }
+            case "chat" -> {
+                String m = e.getString("m");
+                if (!m.isEmpty()) {
+                    d.getServer().getPlayerManager().broadcast(SignedMessage.ofUnsigned(m), d,
+                            MessageType.params(MessageType.CHAT, d));
+                }
             }
             case "use_item" -> d.interactionManager.interactItem(d, w, d.getStackInHand(hand), hand);
             case "attack" -> {

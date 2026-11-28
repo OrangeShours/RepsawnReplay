@@ -3,7 +3,7 @@
   "minVersion": "0.8",
   "package": "com.example.tickreplay.mixin",
   "compatibilityLevel": "JAVA_17",
-  "mixins": ["MobEntityMixin"],
+  "mixins": ["MobEntityMixin", "BlockItemMixin", "PlayerEntityMixin", "PlayerManagerMixin"],
   "client": ["DeathScreenMixin"],
   "injectors": { "defaultRequire": 1 }
 }

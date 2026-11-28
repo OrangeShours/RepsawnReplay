@@ -7,6 +7,7 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.player.*;
+import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
@@ -45,6 +46,8 @@ public class TickReplayMod implements ModInitializer {
         });
 
         // Event capture
+        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) ->
+                ReplayManager.recordChat(sender, message.getContent().getString()));
         PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, be) -> {
             if (player instanceof ServerPlayerEntity sp) ReplayManager.recordBreak(sp, pos, state);
         });
